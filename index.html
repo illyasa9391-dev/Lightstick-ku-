@@ -25,6 +25,9 @@
   #dot{position:absolute;left:100%;top:50%;width:26px;height:26px;margin:-13px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 4px #000;pointer-events:none}
   #save{width:100%;margin:14px 0 0}
   #saved{margin-top:12px}
+  .modes{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+  .modes button{border:2px solid transparent;padding:14px 0}
+  .modes button.on{border-color:#fff}
   label.custom{display:flex;justify-content:space-between;align-items:center;margin-top:14px}
 </style>
 </head>
@@ -56,6 +59,15 @@
   <button data-fx="breathe" disabled>Breathe</button>
   <button data-fx="rainbow" disabled>Rainbow</button>
   <button data-fx="off" disabled style="grid-column:span 2">Light off</button>
+</div>
+
+<h2>Stick effects (test)</h2>
+<div class="modes">
+  <button data-fx="stick2" aria-label="Stick mode 2" disabled>2</button>
+  <button data-fx="stick3" aria-label="Stick mode 3" disabled>3</button>
+  <button data-fx="stick4" aria-label="Stick mode 4" disabled>4</button>
+  <button data-fx="stick5" aria-label="Stick mode 5" disabled>5</button>
+  <button data-fx="stick6" aria-label="Stick mode 6" disabled>6</button>
 </div>
 
 <script>
@@ -112,8 +124,8 @@ async function keepAwake() {
   try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
 }
 
-// packet: 01, mode 01, red, green, blue, 0x64
-const packet = (rgb, level) => new Uint8Array([1, 1, ...rgb.map(v => Math.round(v * level)), 100]);
+// packet: 01, mode, red, green, blue, 0x64 (mode 1 is steady)
+const packet = (rgb, level, mode = 1) => new Uint8Array([1, mode, ...rgb.map(v => Math.round(v * level)), 100]);
 
 // only one Bluetooth write at a time; newer colours replace older waiting ones
 async function send(data) {
@@ -141,7 +153,7 @@ function frame() {
   if (effect === 'blink') return send(packet(colour, tick % 2 ? 0 : b));
   if (effect === 'breathe') return send(packet(colour, b * (0.08 + 0.92 * (1 - Math.cos(tick / 20 * 2 * Math.PI)) / 2)));
   if (effect === 'rainbow') return send(packet(hue(tick * 6 % 360), b));
-  send(packet(colour, b));
+  send(packet(colour, b, effect.startsWith('stick') ? Number(effect.slice(5)) : 1));
 }
 
 function run() {
@@ -189,7 +201,7 @@ function choose(rgb) {
   const hex = toHex(rgb);
   document.querySelectorAll('.swatches button').forEach(x => x.classList.toggle('on', x.dataset.hex === hex));
   if (effect === 'music' || effect === 'beat') $('party').checked = false;
-  if (effect === 'off' || effect === 'rainbow') setEffect('steady'); else if (effect === 'steady') frame();
+  if (effect === 'off' || effect === 'rainbow') setEffect('steady'); else if (effect === 'steady' || effect.startsWith('stick')) frame();
 }
 
 function swatch(hex, name, on) {
@@ -267,7 +279,7 @@ $('connect').onclick = async () => {
     ch = null; enable(false); status('Not connected: ' + e.message);
   }
 };
-$('bright').oninput = () => { if (effect === 'steady') frame(); };
+$('bright').oninput = () => { if (effect === 'steady' || effect.startsWith('stick')) frame(); };
 document.querySelectorAll('[data-fx]').forEach(x => x.onclick = async () => {
   const name = x.dataset.fx;
   if (name === 'music') {
@@ -285,7 +297,7 @@ document.querySelectorAll('[data-fx]').forEach(x => x.onclick = async () => {
     setEffect('beat');
     return;
   }
-  status('Connected.');
+  status(name.startsWith('stick') ? 'Stick mode ' + name.slice(5) + ' sent. Watch what it does.' : 'Connected.');
   setEffect(name);
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && ch) keepAwake(); });
