@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Light Stick Remote</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;padding:20px 16px calc(32px + env(safe-area-inset-bottom));background:#111216;color:#f3f3f5;font:16px/1.4 -apple-system,Roboto,sans-serif;max-width:420px;margin-inline:auto}
+  h1{font-size:22px;margin:0 0 4px}
+  #status{color:#a7a9b4;margin:0 0 14px;min-height:22px}
+  h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#a7a9b4;margin:24px 0 10px}
+  button{font:inherit;font-weight:600;border:0;border-radius:14px;padding:15px;background:#262831;color:inherit;touch-action:manipulation}
+  button:disabled,input:disabled{opacity:.35}
+  #connect{width:100%;background:#f3f3f5;color:#111216}
+  .swatches{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+  .swatches button{aspect-ratio:1;padding:0;border-radius:50%;border:3px solid transparent}
+  .swatches button.on,.fx button.on{border-color:#fff}
+  .fx{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .fx button{border:2px solid transparent}
+  input[type=range]{width:100%}
+  .wheel{position:relative;width:min(100%,300px);margin:0 auto 16px;touch-action:none}
+  .wheel canvas{display:block;width:100%;border-radius:50%}
+  .wheel.locked{opacity:.35;pointer-events:none}
+  #dot{position:absolute;left:100%;top:50%;width:26px;height:26px;margin:-13px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 4px #000;pointer-events:none}
+  #save{width:100%;margin:14px 0 0}
+  #saved{margin-top:12px}
+  .modes{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+  .modes button{border:2px solid transparent;padding:14px 0}
+  .modes button.on{border-color:#fff}
+  label.custom{display:flex;justify-content:space-between;align-items:center;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>Light Stick Remote</h1>
+<p id="status">Turn the stick on until it blinks blue.</p>
+<button id="connect">Connect</button>
+
+<h2>Colour</h2>
+<div class="wheel locked" id="wheel"><canvas width="600" height="600" aria-label="Colour wheel"></canvas><div id="dot"></div></div>
+<div class="swatches" id="swatches"></div>
+<button id="save" disabled>Save this colour</button>
+<div class="swatches" id="saved"></div>
+
+<h2>Brightness</h2>
+<input type="range" id="bright" min="5" max="100" value="100" aria-label="Brightness" disabled>
+
+<h2>Music</h2>
+<div class="fx">
+  <button data-fx="music" disabled>Follow music</button>
+  <button data-fx="beat" disabled>Tap the beat</button>
+</div>
+<label class="custom">New colour on each beat <input type="checkbox" id="party" checked></label>
+
+<h2>Effect</h2>
+<div class="fx">
+  <button data-fx="steady" class="on" disabled>Steady</button>
+  <button data-fx="blink" disabled>Blink</button>
+  <button data-fx="breathe" disabled>Breathe</button>
+  <button data-fx="rainbow" disabled>Rainbow</button>
+  <button data-fx="off" disabled style="grid-column:span 2">Light off</button>
+</div>
+
+<h2>Stick effects (test)</h2>
+<div class="modes">
+  <button data-fx="stick2" aria-label="Stick mode 2" disabled>2</button>
+  <button data-fx="stick3" aria-label="Stick mode 3" disabled>3</button>
+  <button data-fx="stick4" aria-label="Stick mode 4" disabled>4</button>
+  <button data-fx="stick5" aria-label="Stick mode 5" disabled>5</button>
+  <button data-fx="stick6" aria-label="Stick mode 6" disabled>6</button>
+</div>
+
+<script>
+const SERVICE = '0000aa11-1212-efde-1523-785feabcd123';
+const CHAR = '0000aa12-1212-efde-1523-785feabcd123';
+const COLOURS = [['Red','#ff0000'],['Orange','#ff6000'],['Yellow','#ffc000'],['Green','#00ff00'],
+  ['Cyan','#00ffff'],['Blue','#0000ff'],['Purple','#8000ff'],['Pink','#ff1060'],['White','#ffffff']];
+
+const $ = id => document.getElementById(id);
+const status = text => $('status').textContent = text;
+let device, ch, colour = [255,0,0], effect = 'steady', timer, tick = 0, pending, busy = false;
+
+const PARTY = [[255,0,0],[255,96,0],[0,255,0],[0,255,255],[0,0,255],[128,0,255],[255,16,96]];
+let audio, mic, analyser, samples, history = [], pulse = 0, lastBeat = 0, beat = 0, taps = [], tempo = 0, lock;
+
+function stopMic() {
+  if (mic) mic.getTracks().forEach(t => t.stop());
+  if (audio) audio.close();
+  mic = audio = analyser = null;
+}
+
+async function startMic() {
+  stopMic();
+  // must be created during the tap, or iPhone keeps it silent
+  const ctx = audio = new (window.AudioContext || window.webkitAudioContext)();
+  ctx.resume();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  if (audio !== ctx) return stream.getTracks().forEach(t => t.stop());
+  mic = stream;
+  const low = ctx.createBiquadFilter();
+  low.type = 'lowpass'; low.frequency.value = 160;
+  analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
+  ctx.createMediaStreamSource(stream).connect(low).connect(analyser);
+  samples = new Float32Array(analyser.fftSize); history = [];
+}
+
+// a beat is a jump in bass loudness above the recent average
+function listen() {
+  if (!analyser) return false;
+  analyser.getFloatTimeDomainData(samples);
+  const level = Math.sqrt(samples.reduce((a, v) => a + v * v, 0) / samples.length);
+  const avg = history.length ? history.reduce((a, v) => a + v) / history.length : 0;
+  history.push(level); if (history.length > 30) history.shift();
+  return level > 0.01 && level > avg * 1.3 && Date.now() - lastBeat > 280;
+}
+
+function musicFrame(hit) {
+  if (hit) { pulse = 1; lastBeat = Date.now(); beat++; } else pulse *= 0.7;
+  const rgb = $('party').checked ? PARTY[beat % PARTY.length] : colour;
+  send(packet(rgb, $('bright').value / 100 * (0.08 + 0.92 * pulse)));
+}
+
+async function keepAwake() {
+  try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+// packet: 01, mode, red, green, blue, 0x64 (mode 1 is steady)
+const packet = (rgb, level, mode = 1) => new Uint8Array([1, mode, ...rgb.map(v => Math.round(v * level)), 100]);
+
+// only one Bluetooth write at a time; newer colours replace older waiting ones
+async function send(data) {
+  pending = data;
+  if (busy) return;
+  busy = true;
+  while (pending && ch) {
+    const next = pending; pending = null;
+    try {
+      if (ch.writeValueWithResponse) await ch.writeValueWithResponse(next);
+      else await ch.writeValue(next);
+    } catch (e) { status('Could not send: ' + e.message); }
+  }
+  busy = false;
+}
+
+const hue = h => [0,8,4].map(n => {
+  const k = (n + h / 30) % 12;
+  return Math.round(255 * (0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+});
+
+function frame() {
+  const b = $('bright').value / 100;
+  if (effect === 'off') return send(packet([0,0,0], 0));
+  if (effect === 'blink') return send(packet(colour, tick % 2 ? 0 : b));
+  if (effect === 'breathe') return send(packet(colour, b * (0.08 + 0.92 * (1 - Math.cos(tick / 20 * 2 * Math.PI)) / 2)));
+  if (effect === 'rainbow') return send(packet(hue(tick * 6 % 360), b));
+  send(packet(colour, b, effect.startsWith('stick') ? Number(effect.slice(5)) : 1));
+}
+
+function run() {
+  clearInterval(timer); tick = 0;
+  if (effect !== 'music') stopMic();
+  if (!ch) return;
+  if (effect === 'music') { timer = setInterval(() => musicFrame(listen()), 80); return; }
+  if (effect === 'beat') {
+    musicFrame(true);
+    timer = setInterval(() => musicFrame(tempo && Date.now() - lastBeat >= tempo - 40), 80);
+    return;
+  }
+  frame();
+  const speed = { blink: 500, breathe: 150, rainbow: 150 }[effect];
+  if (speed) timer = setInterval(() => { tick++; frame(); }, speed);
+}
+
+function setEffect(name) {
+  effect = name;
+  document.querySelectorAll('[data-fx]').forEach(x => x.classList.toggle('on', x.dataset.fx === name));
+  run();
+}
+
+const toHex = rgb => '#' + rgb.map(v => v.toString(16).padStart(2, '0')).join('');
+const fromHex = hex => [1,3,5].map(i => parseInt(hex.slice(i, i + 2), 16));
+
+// hue in degrees, saturation 0..1, always full strength
+const wheelRgb = (h, sat) => [5,3,1].map(n => {
+  const k = (n + h / 60) % 6;
+  return Math.round(255 * (1 - sat * Math.max(0, Math.min(k, 4 - k, 1))));
+});
+
+function moveDot([r,g,b]) {
+  const max = Math.max(r,g,b), d = max - Math.min(r,g,b);
+  let h = 0;
+  if (d) h = 60 * (max === r ? (g - b) / d : max === g ? (b - r) / d + 2 : (r - g) / d + 4);
+  const rad = h * Math.PI / 180, sat = max ? d / max : 0;
+  $('dot').style.left = 50 + 50 * sat * Math.cos(rad) + '%';
+  $('dot').style.top = 50 + 50 * sat * Math.sin(rad) + '%';
+  $('dot').style.background = toHex([r,g,b]);
+}
+
+function choose(rgb) {
+  colour = rgb;
+  const hex = toHex(rgb);
+  document.querySelectorAll('.swatches button').forEach(x => x.classList.toggle('on', x.dataset.hex === hex));
+  if (effect === 'music' || effect === 'beat') $('party').checked = false;
+  if (effect === 'off' || effect === 'rainbow') setEffect('steady'); else if (effect === 'steady' || effect.startsWith('stick')) frame();
+}
+
+function swatch(hex, name, on) {
+  const b = document.createElement('button');
+  b.style.background = hex; b.dataset.hex = hex; b.title = name;
+  b.setAttribute('aria-label', name); b.disabled = !on;
+  b.onclick = () => { moveDot(fromHex(hex)); choose(fromHex(hex)); };
+  return b;
+}
+for (const [name, hex] of COLOURS) $('swatches').append(swatch(hex, name, false));
+
+let saved = [];
+try { saved = JSON.parse(localStorage.getItem('favourites')) || []; } catch (e) {}
+const showSaved = () => $('saved').replaceChildren(...saved.map(hex => swatch(hex, 'Saved ' + hex, !!ch)));
+$('save').onclick = () => {
+  const hex = toHex(colour);
+  saved = [hex, ...saved.filter(x => x !== hex)].slice(0, 8);
+  try { localStorage.setItem('favourites', JSON.stringify(saved)); } catch (e) {}
+  showSaved();
+};
+showSaved();
+
+(function drawWheel() {
+  const ctx = $('wheel').querySelector('canvas').getContext('2d'), img = ctx.createImageData(600, 600);
+  for (let y = 0; y < 600; y++) for (let x = 0; x < 600; x++) {
+    const dx = x - 299.5, dy = y - 299.5, sat = Math.hypot(dx, dy) / 300;
+    if (sat > 1) continue;
+    img.data.set([...wheelRgb((Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360, sat), 255], (y * 600 + x) * 4);
+  }
+  ctx.putImageData(img, 0, 0);
+})();
+
+function touchWheel(e) {
+  const box = $('wheel').getBoundingClientRect();
+  const dx = e.clientX - box.left - box.width / 2, dy = e.clientY - box.top - box.height / 2;
+  const rgb = wheelRgb((Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360, Math.min(1, Math.hypot(dx, dy) / (box.width / 2)));
+  moveDot(rgb); choose(rgb);
+}
+$('wheel').onpointerdown = e => { $('wheel').setPointerCapture(e.pointerId); touchWheel(e); };
+$('wheel').onpointermove = e => { if (e.buttons) touchWheel(e); };
+moveDot(colour);
+
+async function showBattery(server) {
+  try {
+    const level = await (await (await server.getPrimaryService('battery_service')).getCharacteristic('battery_level')).readValue();
+    if (ch) status('Connected. Battery ' + level.getUint8(0) + '%.');
+  } catch (e) {}
+}
+
+function enable(on) {
+  document.querySelectorAll('.swatches button,[data-fx],#save,#bright').forEach(x => x.disabled = !on);
+  $('wheel').classList.toggle('locked', !on);
+  $('connect').textContent = on ? 'Disconnect' : 'Connect';
+}
+
+function lost() {
+  ch = null; pending = null; clearInterval(timer); stopMic(); enable(false);
+  status('Disconnected. Tap Connect to try again.');
+}
+
+$('connect').onclick = async () => {
+  if (ch) return device.gatt.disconnect();
+  if (!navigator.bluetooth) return status('This browser has no Bluetooth. Use Bluefy on iPhone, Chrome on Android.');
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'BIGBANG' }], optionalServices: [SERVICE, 'battery_service'] });
+    status('Connecting...');
+    device.addEventListener('gattserverdisconnected', lost);
+    const server = await device.gatt.connect();
+    ch = await (await server.getPrimaryService(SERVICE)).getCharacteristic(CHAR);
+    enable(true); keepAwake(); status('Connected. Keep this screen open for effects.');
+    run();
+    showBattery(server);
+  } catch (e) {
+    if (device && device.gatt.connected) device.gatt.disconnect();
+    ch = null; enable(false); status('Not connected: ' + e.message);
+  }
+};
+$('bright').oninput = () => { if (effect === 'steady' || effect.startsWith('stick')) frame(); };
+document.querySelectorAll('[data-fx]').forEach(x => x.onclick = async () => {
+  const name = x.dataset.fx;
+  if (name === 'music') {
+    setEffect('music');
+    try { await startMic(); status('Listening. Play a song nearby.'); }
+    catch (e) { setEffect('steady'); status('No microphone here. Use Tap the beat instead.'); }
+    return;
+  }
+  if (name === 'beat') {
+    const now = Date.now();
+    if (now - taps.at(-1) > 2000) taps = [];
+    taps.push(now); taps = taps.slice(-6);
+    tempo = taps.length > 1 ? (now - taps[0]) / (taps.length - 1) : 0;
+    status(tempo ? Math.round(60000 / tempo) + ' beats per minute' : 'Keep tapping in time with the song.');
+    setEffect('beat');
+    return;
+  }
+  status(name.startsWith('stick') ? 'Stick mode ' + name.slice(5) + ' sent. Watch what it does.' : 'Connected.');
+  setEffect(name);
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ch) keepAwake(); });
+</script>
+</body>
+</html>
